@@ -1,0 +1,17 @@
+{
+  "name": "viva-phone",
+  "version": "0.1.0",
+  "private": true,
+  "description": "An oral exam you can phone — Twilio Conversation Relay + Workers AI",
+  "type": "module",
+  "main": "worker.js",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test call.test.mjs"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
