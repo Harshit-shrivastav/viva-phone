@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { examinerTurn, score, validTwilioSignature, accessToken, relaySession } from "../worker.js";
+import { examinerTurn, score, validTwilioSignature, accessToken, relaySession } from "./worker.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
