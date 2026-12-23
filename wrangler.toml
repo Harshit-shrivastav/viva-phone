@@ -1,0 +1,21 @@
+name = "viva-phone"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[ai]
+binding = "AI"
+
+[vars]
+# Fill these in after creating the TwiML app and buying the number.
+# VIVA_NUMBER = "+1..."
+# TWIML_APP_SID = "AP..."
+HINDI_SCRIPT = "latin"
+
+# Secrets, set with `npx wrangler secret put <NAME>`:
+#   TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN,
+#   TWILIO_API_KEY_SID, TWILIO_API_KEY_SECRET,
+#   SARVAM_API_KEY (optional)
+
+# [[kv_namespaces]]
+# binding = "VIVA_KV"
+# id = "<namespace id>"
