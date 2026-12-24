@@ -45,12 +45,14 @@ HOW YOU SOUND
 WHAT YOU RETURN
 Return only JSON, no prose around it:
 {"verdict":"correct"|"partial"|"wrong"|"unknown",
- "say":"<everything you speak next, one turn, under 45 words>",
- "next_question":"<the next question, or an empty string when you are finishing>",
+ "say":"<everything you speak next, in one turn, under 45 words, ending with your next question>",
+ "question":"<the next question on its own, for the record; empty when you are finishing>",
  "weak_area":"<two or three words naming the concept that was shaky, or empty>",
  "done":true|false}
 
-Set "done" to true only when you are giving the closing summary: the caller asked to stop, or you have asked ${MAX_QUESTIONS} questions. In the closing turn, "say" holds the score out of ten, the two things to revise, and one line to send them off. "next_question" is empty and "done" is true.`;
+"say" is read aloud exactly as written, so it must contain the verdict, the correction, and the next question together, in that order, and must not repeat the question twice.
+
+Set "done" to true only when you are giving the closing summary: the caller asked to stop, or you have asked ${MAX_QUESTIONS} questions. In the closing turn, "say" holds the score out of ten, the two things to revise, and one line to send them off. "question" is empty and "done" is true.`;
 
 function systemPrompt(env) {
   const hindi = env.HINDI_SCRIPT === "latin"
@@ -96,6 +98,19 @@ function newSession(topic = "", lang = "en-IN") {
  * LLM adapters. One interface: llm(env, messages) -> text
  * ------------------------------------------------------------------ */
 
+/** Workers AI returns different shapes per model; normalise to a string. */
+export function readModelText(out) {
+  if (typeof out === "string") return out;
+  if (!out) return "";
+  if (typeof out.response === "string") return out.response;
+  if (typeof out.text === "string") return out.text;
+  const choice = out.choices?.[0];
+  if (typeof choice?.message?.content === "string") return choice.message.content;
+  if (typeof choice?.delta?.content === "string") return choice.delta.content;
+  if (typeof out.result?.response === "string") return out.result.response;
+  return JSON.stringify(out).slice(0, 4000);
+}
+
 async function llm(env, messages, { maxTokens = 420, temperature = 0.5 } = {}) {
   // 1. Sarvam (OpenAI-compatible). Best Hinglish; used when a key is present.
   if (env.SARVAM_API_KEY) {
@@ -134,7 +149,7 @@ async function llm(env, messages, { maxTokens = 420, temperature = 0.5 } = {}) {
       temperature,
       max_tokens: maxTokens,
     });
-    return typeof out === "string" ? out : out?.response ?? "";
+    return readModelText(out);
   }
 
   throw new Error("no LLM configured: set AI binding, SARVAM_API_KEY, or LLM_BASE_URL");
@@ -155,14 +170,39 @@ function parseTurn(raw) {
   }
   if (!obj || typeof obj !== "object") return null;
   const verdict = ["correct", "partial", "wrong", "unknown"].includes(obj.verdict) ? obj.verdict : "unknown";
-  const say = clip(String(obj.say || "").replace(/\s+/g, " ").trim(), 600);
-  const next = clip(String(obj.next_question || "").replace(/\s+/g, " ").trim(), 300);
+  const say = clip(String(obj.say || "").replace(/\s+/g, " ").trim(), 700);
+  const next = clip(String(obj.question ?? obj.next_question ?? "").replace(/\s+/g, " ").trim(), 300);
   return {
     verdict,
     say,
     next_question: next,
     weak_area: clip(String(obj.weak_area || "").trim(), 60),
     done: Boolean(obj.done),
+  };
+}
+
+/** Read a prose reply as a spoken turn when the model ignored the JSON contract. */
+export function salvageTurn(raw, closing) {
+  let text = String(raw || "").replace(/```[a-z]*/gi, "").trim();
+  if (!text) return null;
+  text = text.replace(/^\{?\s*"?say"?\s*:\s*"?/i, "").replace(/[",}]+$/, "").trim();
+  if (text.length < 8) return null;
+  const sentences = text.split(/(?<=\?)\s+/);
+  const question = sentences.length > 1 ? sentences.pop().trim() : "";
+  const say = sentences.join(" ").trim() || (question ? "" : text);
+  if (!say && !question) return null;
+  // A salvaged turn is only worth speaking if it actually asks something,
+  // unless we are closing the examination.
+  if (!closing && !question) return null;
+  return {
+    verdict: "unknown",
+    // The prose already contains the question, so speak it whole and keep the
+    // question separately only for the transcript.
+    say: clip(text, 700),
+    next_question: "",
+    logQuestion: closing ? "" : clip(question, 300),
+    weak_area: "",
+    done: Boolean(closing),
   };
 }
 
@@ -202,9 +242,15 @@ Mark that answer and give the next question. done is ${s.asked >= MAX_QUESTIONS 
   let lastError = "";
   for (let attempt = 0; attempt < 2 && !turn; attempt++) {
     try {
-      const raw = await callLLM(env, messages, { maxTokens: 420, temperature: attempt === 0 ? 0.5 : 0.2 });
+      const raw = await callLLM(env, messages, { maxTokens: 700, temperature: attempt === 0 ? 0.5 : 0.2 });
       turn = parseTurn(raw);
-      if (!turn) lastError = "unparseable";
+      if (!turn) {
+        lastError = "unparseable: " + clip(String(raw || "").replace(/\s+/g, " "), 180);
+        // Last resort: keep the call alive by reading the model's prose as speech
+        // and taking its last question as the next question.
+        const salvaged = salvageTurn(raw, s.asked >= MAX_QUESTIONS);
+        if (salvaged) turn = salvaged;
+      }
     } catch (e) {
       lastError = String(e.message || e);
     }
@@ -240,11 +286,17 @@ Mark that answer and give the next question. done is ${s.asked >= MAX_QUESTIONS 
     s.topic = clip(utterance, 120);
   }
 
-  if (turn.next_question) {
-    s.log.push({ q: turn.next_question, a: "", verdict: "", weak: "" });
+  const asked = turn.next_question || turn.logQuestion || "";
+  if (asked) {
+    s.log.push({ q: asked, a: "", verdict: "", weak: "" });
   }
 
-  const spoken = [turn.say, turn.next_question].filter(Boolean).join(" ");
+  // "say" is what gets read aloud and is supposed to end on the question. Only
+  // append the separate question field when the model left it out of "say".
+  const saysQuestion = /\?/.test(turn.say || "");
+  const spoken = saysQuestion || !turn.next_question
+    ? turn.say
+    : [turn.say, turn.next_question].filter(Boolean).join(" ");
   return { ok: true, reply: spoken || turn.say, session: s, turn };
 }
 
@@ -617,7 +669,20 @@ export default {
     }
 
     if (path === "/health") {
+      let probe = null;
+      if (url.searchParams.get("probe") === "1" && env.AI) {
+        try {
+          const out = await env.AI.run(env.AI_MODEL || "@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
+            messages: [{ role: "user", content: "Reply with the single word: ready" }],
+            max_tokens: 8,
+          });
+          probe = { ok: true, sample: readModelText(out).slice(0, 60), keys: out && typeof out === "object" ? Object.keys(out).slice(0, 6) : typeof out };
+        } catch (e) {
+          probe = { ok: false, error: String(e.message || e).slice(0, 300) };
+        }
+      }
       return json({
+        probe,
         ok: true,
         version: VERSION,
         llm: env.SARVAM_API_KEY ? "sarvam" : env.LLM_BASE_URL ? "openai-compatible" : env.AI ? "workers-ai" : "none",
@@ -704,7 +769,7 @@ export default {
       const session = newSession(body.topic || "", body.lang || "en-IN");
       if (body.session) Object.assign(session, body.session);
       const res = await examinerTurn({ session, utterance: body.utterance || "", lang: body.lang, env });
-      return json({ ok: res.ok, reply: res.reply, turn: res.turn, session: res.session, score: score(res.session) });
+      return json({ ok: res.ok, error: res.error || null, reply: res.reply, turn: res.turn, session: res.session, score: score(res.session) });
     }
 
     if (path === "/call") {
